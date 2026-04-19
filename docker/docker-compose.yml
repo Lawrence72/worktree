@@ -1,0 +1,43 @@
+version: '3.8'
+
+services:
+  php:
+    build: .
+    container_name: php83-dev
+    ports:
+      - "80:80"
+    volumes:
+      - ./public:/var/www/html/main
+      - /Users/dillydale/workspace/dockertest:/var/www/html/worktrees
+      - ./apache.conf:/etc/apache2/sites-available/000-default.conf
+    environment:
+      - MYSQL_HOST=mysql
+      - MYSQL_USER=phpuser
+      - MYSQL_PASSWORD=phppass
+      - MYSQL_DATABASE=phpdb
+    depends_on:
+      - mysql
+    networks:
+      - phpnet
+
+  mysql:
+    image: mysql:8.0
+    container_name: mysql8-dev
+    environment:
+      - MYSQL_ROOT_PASSWORD=rootpass
+      - MYSQL_USER=phpuser
+      - MYSQL_PASSWORD=phppass
+      - MYSQL_DATABASE=phpdb
+    volumes:
+      - mysqldata:/var/lib/mysql
+    ports:
+      - "3306:3306"
+    networks:
+      - phpnet
+
+volumes:
+  mysqldata:
+
+networks:
+  phpnet:
+    driver: bridge

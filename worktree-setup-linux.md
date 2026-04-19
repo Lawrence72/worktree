@@ -158,6 +158,161 @@ end
 
 ---
 
+## Part 2b — Docker (Alternative to Vagrant)
+
+If you're using Docker instead of Vagrant the setup is very similar — you just use volumes instead of synced folders. On Linux, `.local` domains can work fine with dnsmasq but `.test` is recommended to avoid any mDNS conflicts.
+
+> **Note:** Replace `myapp.test` with your own local domain. Add a dnsmasq entry for `*.myapp.test` the same way as Part 1, just using your `.test` domain instead.
+
+### DNS
+
+Using NetworkManager's dnsmasq plugin:
+
+```bash
+sudo nano /etc/NetworkManager/dnsmasq.d/myapp.conf
+```
+
+```
+address=/.myapp.test/127.0.0.1
+```
+
+```bash
+sudo systemctl restart NetworkManager
+```
+
+> **Note:** Docker on Linux maps to `127.0.0.1` via port mapping, unlike Vagrant which uses a private network IP.
+
+### Project structure
+
+```
+your-project/
+    Dockerfile
+    apache.conf
+    docker-compose.yml
+    public/              ← main site webroot
+```
+
+### Dockerfile
+
+```dockerfile
+FROM php:8.3-apache
+
+# Enable required Apache modules
+RUN a2enmod vhost_alias rewrite
+
+# Install PHP extensions
+RUN docker-php-ext-install mysqli pdo pdo_mysql
+```
+
+### apache.conf
+
+```apache
+# ── Main site ───────────────────────────────────────────────────────────────
+<VirtualHost *:80>
+    ServerName myapp.test
+    DocumentRoot /var/www/html/main
+
+    <Directory /var/www/html/main>
+        Options FollowSymLinks
+        AllowOverride All
+        Require all granted
+    </Directory>
+</VirtualHost>
+
+# ── Worktrees wildcard ──────────────────────────────────────────────────────
+<VirtualHost *:80>
+    ServerName worktrees.myapp.test
+    ServerAlias *.myapp.test
+
+    # %1 captures the subdomain — maps automatically to the branch folder name
+    VirtualDocumentRoot /var/www/html/worktrees/%1/public
+
+    <Directory /var/www/html/worktrees/*/public>
+        Options FollowSymLinks
+        AllowOverride All
+        Require all granted
+    </Directory>
+</VirtualHost>
+```
+
+### docker-compose.yml
+
+```yaml
+version: '3.8'
+
+services:
+  php:
+    build: .
+    container_name: php83-dev
+    ports:
+      - "80:80"
+    volumes:
+      - ./public:/var/www/html/main
+      # Mount at the PROJECT level — the folder containing your branch folders
+      # Change this path per project:
+      - /home/you/workspace/your-project:/var/www/html/worktrees
+      - ./apache.conf:/etc/apache2/sites-available/000-default.conf
+    environment:
+      - MYSQL_HOST=mysql
+      - MYSQL_USER=phpuser
+      - MYSQL_PASSWORD=phppass
+      - MYSQL_DATABASE=phpdb
+    depends_on:
+      - mysql
+    networks:
+      - phpnet
+
+  mysql:
+    image: mysql:8.0
+    container_name: mysql8-dev
+    environment:
+      - MYSQL_ROOT_PASSWORD=rootpass
+      - MYSQL_USER=phpuser
+      - MYSQL_PASSWORD=phppass
+      - MYSQL_DATABASE=phpdb
+    volumes:
+      - mysqldata:/var/lib/mysql
+    ports:
+      - "3306:3306"
+    networks:
+      - phpnet
+
+volumes:
+  mysqldata:
+
+networks:
+  phpnet:
+    driver: bridge
+```
+
+### Directory structure inside the container
+
+```
+/var/www/html/main/              ← main repo webroot
+/var/www/html/worktrees/
+    feature-payments/
+        public/                  ← feature-payments.myapp.test
+    feature-api/
+        public/                  ← feature-api.myapp.test
+```
+
+### Starting and stopping
+
+```bash
+# Start
+docker compose up -d
+
+# Stop
+docker compose down
+
+# Restart after config changes
+docker compose down && docker compose up -d --build
+```
+
+> **Note:** Unlike Vagrant, Docker doesn't need a reload when you add a new worktree — the whole workspace folder is already mounted so new branches appear in the container automatically. 🎉
+
+---
+
 ## Part 3 — Apache Configuration
 
 Two virtual hosts — one for your main repo, one wildcard that handles all worktrees automatically. This config lives inside the Vagrant box and never needs to change.
@@ -292,8 +447,6 @@ SHARED_ITEMS=(
 
 ```
 .worktree-config
-src/config/config.ini
-var/
 ```
 
 ### First time setup on a new machine
