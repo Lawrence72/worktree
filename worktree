@@ -1,0 +1,421 @@
+#!/bin/bash
+# worktree — git worktree manager
+# Usage: worktree {create|commit|merge|close|list} [branch-name] [--discard]
+
+WORKTREE_HOME="$HOME/workspace"
+SHARED_ITEMS=()
+WORKTREE_BASE_URL=""
+
+# ---------------------------------------------------------------------------
+# Load project config (.worktree-config in repo root)
+# ---------------------------------------------------------------------------
+
+_wt_load_config() {
+    local root
+    root=$(git rev-parse --show-toplevel 2>/dev/null)
+    if [ -n "$root" ] && [ -f "$root/.worktree-config" ]; then
+        # shellcheck source=/dev/null
+        source "$root/.worktree-config"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+_wt_repo_root() {
+    git rev-parse --show-toplevel 2>/dev/null
+}
+
+_wt_repo_name() {
+    basename "$(_wt_repo_root)"
+}
+
+_wt_check_main_repo() {
+    if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        echo "Error: Not inside a git repository."
+        return 1
+    fi
+    if [ -n "$(git rev-parse --show-cdup 2>/dev/null)" ]; then
+        echo "Error: Run this from the ROOT of the repository."
+        return 1
+    fi
+    if [ ! -d ".git" ]; then
+        echo "Error: Run this from the MAIN repository, not a linked worktree."
+        return 1
+    fi
+}
+
+_wt_validate_branch() {
+    local branch="$1"
+    if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
+        echo "Error: '$branch' is not a valid git branch name."
+        return 1
+    fi
+}
+
+_wt_prompt() {
+    local question="$1"
+    local answer
+    echo -n "$question (y/n): "
+    read -r answer </dev/tty
+    [[ "$answer" =~ ^[Yy]$ ]]
+}
+
+# ---------------------------------------------------------------------------
+# Symlink shared files from main repo into a worktree
+# ---------------------------------------------------------------------------
+
+_wt_link_shared() {
+    local target="$1"
+    local repo_root
+    repo_root=$(_wt_repo_root)
+
+    if [ ${#SHARED_ITEMS[@]} -eq 0 ]; then
+        return 0
+    fi
+
+    echo "Linking shared files from main repo..."
+
+    for item in "${SHARED_ITEMS[@]}"; do
+        local source="$repo_root/$item"
+        local dest="$target/$item"
+
+        if [ ! -e "$source" ]; then
+            echo "  Warning: '$item' not found in main repo — skipping."
+            continue
+        fi
+
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            echo "  Skipping '$item' — already exists in worktree."
+            continue
+        fi
+
+        cp -r "$source" "$dest"
+        echo "  Copied: $item"
+    done
+
+    echo ""
+}
+
+# ---------------------------------------------------------------------------
+# worktree create <branch>
+# ---------------------------------------------------------------------------
+
+_wt_create() {
+    local feature="$1"
+
+    if [ -z "$feature" ]; then
+        echo "Usage: worktree create <branch-name>"
+        return 1
+    fi
+
+    _wt_check_main_repo || return 1
+    _wt_load_config
+    _wt_validate_branch "$feature" || return 1
+
+    local repo target
+    repo=$(_wt_repo_name)
+    target="$WORKTREE_HOME/$repo/$feature"
+
+    if [ -d "$target" ]; then
+        echo "Error: Worktree already exists at $target"
+        return 1
+    fi
+
+    mkdir -p "$WORKTREE_HOME/$repo"
+    echo "Creating worktree at $target..."
+
+    if git show-ref --verify --quiet "refs/heads/$feature"; then
+        echo "Branch '$feature' already exists — checking it out into new worktree."
+        git worktree add "$target" "$feature" || return 1
+    else
+        git worktree add "$target" -b "$feature" || return 1
+    fi
+
+    # Symlink shared files from main repo
+    _wt_link_shared "$target"
+
+    # Smart dependency install
+    if [ -f "$target/composer.json" ]; then
+        if _wt_prompt "composer.json found — run composer install?"; then
+            (cd "$target" && composer install)
+        fi
+    fi
+
+    if [ -f "$target/package.json" ]; then
+        if _wt_prompt "package.json found — run npm install?"; then
+            (cd "$target" && npm install)
+        fi
+    fi
+
+    cd "$target" || return 1
+
+    echo ""
+    echo "Ready! Now in: $target"
+    echo "Branch:        $feature"
+
+    if [ -n "$WORKTREE_BASE_URL" ]; then
+        echo "URL:           $WORKTREE_BASE_URL/$feature/"
+    fi
+
+    echo ""
+
+    if _wt_prompt "Open in VS Code?"; then
+        if command -v code >/dev/null 2>&1; then
+            code .
+        else
+            echo "Error: 'code' command not found in PATH."
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# worktree close <branch> [--discard]
+# ---------------------------------------------------------------------------
+
+_wt_close() {
+    local feature force=0
+
+    for arg in "$@"; do
+        if [ "$arg" = "--discard" ]; then
+            force=1
+        else
+            feature="$arg"
+        fi
+    done
+
+    if [ -z "$feature" ]; then
+        echo "Usage: worktree close <branch-name> [--discard]"
+        return 1
+    fi
+
+    _wt_check_main_repo || return 1
+    _wt_load_config
+
+    local repo target
+    repo=$(_wt_repo_name)
+    target="$WORKTREE_HOME/$repo/$feature"
+
+    if [ ! -d "$target" ]; then
+        echo "Error: No worktree found at $target"
+        return 1
+    fi
+
+    # Step 1: uncommitted changes
+    local dirty
+    dirty=$(git -C "$target" status --porcelain 2>/dev/null)
+    if [ -n "$dirty" ]; then
+        echo "Uncommitted changes found in '$feature'."
+        if _wt_prompt "Commit them now?"; then
+            local message
+            echo -n "Commit message: "
+            read -r message </dev/tty
+            if [ -z "$message" ]; then
+                echo "Error: Commit message cannot be empty."
+                return 1
+            fi
+            git -C "$target" add .
+            git -C "$target" commit -m "$message" || return 1
+        else
+            if [ "$force" -eq 0 ]; then
+                echo "Tip: use --discard to discard uncommitted changes and close anyway."
+                return 1
+            fi
+        fi
+    fi
+
+    # Step 2: unmerged into main
+    local unmerged
+    unmerged=$(git log "main..$feature" --oneline 2>/dev/null | wc -l | tr -d ' ')
+    if [ "$unmerged" -gt 0 ]; then
+        echo "Branch '$feature' has $unmerged commit(s) not yet merged into main."
+        if _wt_prompt "Merge into main now?"; then
+            echo "Switching to main..."
+            git checkout main || return 1
+            echo "Merging '$feature'..."
+            if git merge "$feature" --no-ff -m "Merge branch '$feature' into main"; then
+                echo "Merged successfully."
+                if _wt_prompt "Push main to origin?"; then
+                    git push origin main
+                fi
+            else
+                echo "Merge conflict. Resolve conflicts then commit manually."
+                return 1
+            fi
+        fi
+    fi
+
+    # Step 3: remove worktree
+    echo "Removing worktree '$feature'..."
+    if [ "$force" -eq 1 ]; then
+        git worktree remove --force "$target" || return 1
+    else
+        if ! git worktree remove "$target"; then
+            echo "Tip: use --discard to remove a worktree with uncommitted changes."
+            return 1
+        fi
+    fi
+    echo "Worktree removed."
+
+    # Step 4: offer branch deletion
+    if _wt_prompt "Delete branch '$feature' as well?"; then
+        if ! git branch -d "$feature" 2>/dev/null; then
+            if _wt_prompt "Branch not fully merged. Force delete?"; then
+                git branch -D "$feature"
+            fi
+        fi
+    fi
+
+    echo "Done."
+}
+
+# ---------------------------------------------------------------------------
+# worktree commit <branch> [message]
+# ---------------------------------------------------------------------------
+
+_wt_commit() {
+    local feature="$1"
+    shift
+    local message="$*"
+
+    if [ -z "$feature" ]; then
+        echo "Usage: worktree commit <branch-name> [message]"
+        return 1
+    fi
+
+    _wt_check_main_repo || return 1
+    _wt_load_config
+
+    local repo target
+    repo=$(_wt_repo_name)
+    target="$WORKTREE_HOME/$repo/$feature"
+
+    if [ ! -d "$target" ]; then
+        echo "Error: No worktree found at $target"
+        return 1
+    fi
+
+    if [ -z "$message" ]; then
+        echo -n "Commit message: "
+        read -r message </dev/tty
+    fi
+
+    if [ -z "$message" ]; then
+        echo "Error: Commit message cannot be empty."
+        return 1
+    fi
+
+    git -C "$target" add .
+    git -C "$target" commit -m "$message"
+}
+
+# ---------------------------------------------------------------------------
+# worktree merge <branch>
+# ---------------------------------------------------------------------------
+
+_wt_merge() {
+    local feature="$1"
+
+    if [ -z "$feature" ]; then
+        echo "Usage: worktree merge <branch-name>"
+        return 1
+    fi
+
+    _wt_check_main_repo || return 1
+    _wt_load_config
+
+    if ! git show-ref --verify --quiet "refs/heads/$feature"; then
+        echo "Error: Branch '$feature' does not exist."
+        return 1
+    fi
+
+    local repo target
+    repo=$(_wt_repo_name)
+    target="$WORKTREE_HOME/$repo/$feature"
+
+    if [ -d "$target" ]; then
+        local dirty
+        dirty=$(git -C "$target" status --porcelain 2>/dev/null)
+        if [ -n "$dirty" ]; then
+            echo "Error: '$feature' has uncommitted changes. Run 'worktree commit $feature' first."
+            return 1
+        fi
+    fi
+
+    echo "Switching to main..."
+    git checkout main || return 1
+
+    echo "Merging '$feature' into main..."
+    if git merge "$feature" --no-ff -m "Merge branch '$feature' into main"; then
+        echo "Merged successfully."
+        if _wt_prompt "Push main to origin?"; then
+            git push origin main
+        fi
+    else
+        echo "Merge conflict. Resolve conflicts then commit manually."
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# worktree list
+# ---------------------------------------------------------------------------
+
+_wt_list() {
+    _wt_load_config
+
+    echo ""
+    echo "Active worktrees:"
+    echo ""
+
+    git worktree list --porcelain | awk '
+        /^worktree / { path = substr($0, 10) }
+        /^branch /   { branch = substr($0, 8); sub("refs/heads/", "", branch) }
+        /^HEAD /     { head = substr($0, 6) }
+        /^$/         {
+            if (path != "")
+                printf "  %-55s %s\n", path, (branch != "" ? branch : "(detached)")
+            path = ""; branch = ""; head = ""
+        }
+        END {
+            if (path != "")
+                printf "  %-55s %s\n", path, (branch != "" ? branch : "(detached)")
+        }
+    '
+
+    if [ -n "$WORKTREE_BASE_URL" ]; then
+        echo ""
+        echo "URL: $WORKTREE_BASE_URL/$feature/"
+    fi
+
+    echo ""
+}
+
+# ---------------------------------------------------------------------------
+# Dispatcher
+# ---------------------------------------------------------------------------
+
+COMMAND=$1
+shift
+
+case "$COMMAND" in
+    create) _wt_create "$@" ;;
+    commit) _wt_commit "$@" ;;
+    merge)  _wt_merge  "$@" ;;
+    close)  _wt_close  "$@" ;;
+    list)   _wt_list ;;
+    *)
+        echo ""
+        echo "Usage: worktree <command> [options]"
+        echo ""
+        echo "  create <branch>               Create a new worktree and switch into it"
+        echo "  commit <branch> [message]     Stage all changes and commit"
+        echo "  merge  <branch>               Merge branch into main and optionally push"
+        echo "  close  <branch> [--discard]   Guided close: commit, merge, remove, delete"
+        echo "  list                          Show all active worktrees"
+        echo ""
+        echo "  Config: add .worktree-config to your repo root (see .worktree-config.example)"
+        echo ""
+        ;;
+esac

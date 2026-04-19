@@ -1,0 +1,16 @@
+# .worktree-config.example
+# Copy this to .worktree-config and adjust for your local machine.
+# .worktree-config should be in .gitignore — commit this example file instead.
+
+# Where worktrees are created
+WORKTREE_HOME="/path/to/workspace"
+
+# Browser URL for worktrees (optional — shown after create and in list)
+WORKTREE_BASE_URL=""
+
+# Files and folders to copy from the main repo into each new worktree.
+# Paths are relative to the repo root.
+SHARED_ITEMS=(
+    "config.ini"
+    "temp"
+)
